@@ -73,7 +73,15 @@ module ddram
 	input  [27:1] ch6_addr,
 	input  [63:0] ch6_din,
 	input         ch6_req,
-	output        ch6_ready
+	output        ch6_ready,
+
+	// framebuffer readback for direct video:
+	// burst read of RD7_LEN 64bit words, one request at a time
+	input  [24:0] ch7_addr,		// 64bit word address
+	input         ch7_req,
+	output [63:0] ch7_dout,
+	output        ch7_valid,	// a word of the burst is on ch7_dout
+	output        ch7_last		// it is the last word of the burst
 );
 
 reg  [7:0] ram_burst;
@@ -109,13 +117,38 @@ reg [27:1] cache_addr[2:1];
 reg  [1:0] state  = 0;
 reg  [2:1] cached = 0;
 reg  [2:0] ch = 0; 
-reg  [6:1] ch_rq;
+reg  [7:1] ch_rq;
+
+localparam RD7_LEN = 60;	// words per burst, must be < 64
+
+reg [63:0] rd7_q;
+reg  [5:0] rd7_cnt;
+reg        rd7_act   = 0;
+reg        rd7_valid = 0;
+reg        rd7_last  = 0;
+
+assign ch7_dout  = rd7_q;
+assign ch7_valid = rd7_valid;
+assign ch7_last  = rd7_last;
 
 always @(posedge DDRAM_CLK) begin
 
 
-	ch_rq <= ch_rq | {ch6_req, ch5_req, ch4_req, ch3_req, ch2_req, ch1_req};
+	ch_rq <= ch_rq | {ch7_req, ch6_req, ch5_req, ch4_req, ch3_req, ch2_req, ch1_req};
 	ready <= 0;
+
+	// words of the burst are taken independent of DDRAM_BUSY
+	rd7_valid <= 0;
+	rd7_last  <= 0;
+	rd7_q <= DDRAM_DOUT;	// free running, only used together with rd7_valid
+	if(rd7_act && DDRAM_DOUT_READY) begin
+		rd7_valid <= 1;
+		rd7_cnt   <= rd7_cnt - 1'd1;
+		if(rd7_cnt == 1) begin
+			rd7_last <= 1;
+			rd7_act  <= 0;
+		end
+	end
 
 	if(!DDRAM_BUSY) begin
 		ram_write <= 0;
@@ -244,6 +277,17 @@ always @(posedge DDRAM_CLK) begin
                ready[6]         <= 1;
 				end
 
+				else if(ch_rq[7] || ch7_req) begin
+					ch_rq[7]         <= 0;
+					ch               <= 7;
+					ram_address      <= {ch7_addr, 2'b00};
+					ram_read         <= 1;
+					ram_burst        <= RD7_LEN;
+					rd7_cnt          <= RD7_LEN;
+					rd7_act          <= 1;
+					state            <= 3;
+				end
+
 			1: if(DDRAM_DOUT_READY) begin
 					ram_q[ch]        <= DDRAM_DOUT;
 					ready[ch]        <= 1;
@@ -254,6 +298,9 @@ always @(posedge DDRAM_CLK) begin
 					next_q[ch]       <= DDRAM_DOUT;
 					state            <= 0;
 				end
+
+			3: if(!rd7_act) state <= 0;
+
 		endcase
 	end
 end
